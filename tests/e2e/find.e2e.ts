@@ -13,6 +13,37 @@ const TEXT = Array.from(
   (_, i) => `${i}. Өвөл болж байна. Энэ өвөл хүйтэн.`,
 ).join("\n");
 
+test("хайж байхдаа гарын байрлалын товчийг дарахад үргэлжлүүлэн хайлтын талбарт бичнэ", async () => {
+  const context = await app.context();
+  const page = await context.newPage();
+  await page.goto(app.url, { waitUntil: "domcontentloaded" });
+  await ready(page);
+  const editor = page.locator("#editor");
+  const query = page.getByPlaceholder("Хайх");
+  await editor.fill("north south");
+  await page.click("#findBtn");
+  await query.fill("north");
+  await page.keyboard.press("Control+Backslash");
+  const chip = page.locator(".layout-chip");
+  assert.equal(
+    await query.getAttribute("data-layout"),
+    await chip.getAttribute("data-layout"),
+  );
+  await page.click(".layout-chip");
+  await page.keyboard.type("west");
+  assert.deepEqual(
+    [await editor.inputValue(), await query.inputValue()],
+    ["north south", "northwest"],
+  );
+  assert.equal(await query.getAttribute("data-layout"), null);
+  await query.press("Escape");
+  await editor.press("Control+Backslash");
+  await chip.focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "editor");
+  await context.close();
+});
+
 test("⌘/Ctrl+F хайж, олдцоор гүйлгэж, нэгийг ба бүгдийг солино", async () => {
   const context = await app.context();
   const page = await context.newPage();
@@ -301,3 +332,57 @@ test(
     await context.close();
   },
 );
+
+const LONG = Array.from(
+  { length: 300 },
+  (_, i) => `${i}. Өвөл болж байна. Энэ өвөл хүйтэн.`,
+).join("\n");
+
+test("нэг фреймд олон удаа шилжихэд идэвхтэй олдоц харагдсаар байна", async () => {
+  const context = await app.context();
+  const page = await context.newPage();
+  await page.goto(app.url, { waitUntil: "domcontentloaded" });
+  await ready(page);
+  await chooseSlot(page, "Судалгаа");
+  await page.evaluate((text) => {
+    const area = document.querySelector<HTMLTextAreaElement>("#editor")!;
+    area.value = text;
+    area.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    area.focus();
+    area.setSelectionRange(0, 0);
+  }, LONG);
+  const mac = await page.evaluate(() => /Mac/.test(navigator.platform));
+  await page.keyboard.press((mac ? "Meta" : "Control") + "+f");
+  await page.keyboard.type("өвөл");
+  await page.waitForFunction(() => document.querySelector(".find-mark"));
+  const seen = await page.evaluate(async () => {
+    const input = document.querySelector<HTMLInputElement>(".find-input")!;
+    const press = (shiftKey: boolean) =>
+      input.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          shiftKey,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    await new Promise(requestAnimationFrame);
+    for (let i = 0; i < 81; i++) press(false);
+    const frame = () => new Promise(requestAnimationFrame);
+    await frame();
+    await frame();
+    const area = document.querySelector<HTMLTextAreaElement>("#editor")!;
+    const box = area.getBoundingClientRect();
+    const mark = document
+      .querySelector(".find-mark.is-current")
+      ?.getBoundingClientRect();
+    return {
+      count: document.querySelector(".find-count")!.textContent,
+      at: area.selectionStart,
+      inside: !!mark && mark.top >= box.top && mark.bottom <= box.bottom,
+    };
+  });
+  assert.equal(seen.count, "82/600");
+  assert.equal(seen.inside, true);
+  await page.close();
+});

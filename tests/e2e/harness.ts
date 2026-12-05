@@ -50,8 +50,7 @@ async function launch(): Promise<Browser> {
   }
 }
 
-function fixtures(): Fixtures {
-  const dir = mkdtempSync(join(tmpdir(), "hunspell-e2e-"));
+function fixtures(dir: string): Fixtures {
   const write = (name: string, data: string | Uint8Array): string => {
     const path = join(dir, name);
     writeFileSync(path, data);
@@ -114,6 +113,7 @@ function fixtures(): Fixtures {
 
 export async function startApp(): Promise<App> {
   const cacheDir = mkdtempSync(join(tmpdir(), "hunspell-vite-"));
+  const fixtureDir = mkdtempSync(join(tmpdir(), "hunspell-e2e-"));
   const server: ViteDevServer = await createServer({
     logLevel: "silent",
     cacheDir,
@@ -122,12 +122,17 @@ export async function startApp(): Promise<App> {
   await server.listen();
   await server.warmupRequest("/src/main.ts");
   const url = server.resolvedUrls!.local[0]!;
-  const browser = await launch();
+  const browser = await launch().catch(async (error: unknown) => {
+    await server.close();
+    rmSync(cacheDir, { recursive: true, force: true });
+    rmSync(fixtureDir, { recursive: true, force: true });
+    throw error;
+  });
   const contexts: BrowserContext[] = [];
   return {
     url,
     browser,
-    files: fixtures(),
+    files: fixtures(fixtureDir),
     async context(options = {}) {
       const context = await browser.newContext({
         viewport: { width: 1600, height: 950 },
@@ -151,6 +156,7 @@ export async function startApp(): Promise<App> {
       await browser.close();
       await server.close();
       rmSync(cacheDir, { recursive: true, force: true });
+      rmSync(fixtureDir, { recursive: true, force: true });
     },
   };
 }
@@ -305,3 +311,8 @@ export async function answer(page: Page, label: string): Promise<void> {
     .getByRole("button", { name: label, exact: true })
     .click();
 }
+
+const MAC = process.platform === "darwin";
+export const LINE_END = MAC ? "Meta+ArrowRight" : "End";
+export const DOC_START = MAC ? "Meta+ArrowUp" : "Control+Home";
+export const DOC_END = MAC ? "Meta+ArrowDown" : "Control+End";

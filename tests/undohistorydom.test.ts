@@ -201,3 +201,94 @@ test("execCommand ажиллахгүй үед цэвэрлэсэн бичвэр�
   key(editor, "z");
   assert.equal(editor.value, "бичвэр\nнэмсэн үгс");
 });
+
+test("хуудас нуугдахад хүлээгдэж буй undo түүхийг шууд хадгална", async () => {
+  const { loadStored } = await import("../src/editor/undostore.ts");
+  const editor = editorWith("First sentence.");
+  initUndoHistory({ editor, slot: () => "hide-flush" });
+  type(editor, " Revised.");
+  assert.equal(await loadStored("hide-flush"), null);
+  window.dispatchEvent(new Event("pagehide"));
+  await wait(50);
+  const stored = await loadStored("hide-flush");
+  assert.ok(stored);
+  assert.ok(stored.history.undo.length > 0);
+});
+
+test("IME бичлэгийн дараах undo анхны курсорыг сэргээнэ", () => {
+  const editor = editorWith("ABCDE");
+  editor.focus();
+  initUndoHistory({ editor, slot: () => "ime" });
+  editor.setSelectionRange(1, 1);
+  document.dispatchEvent(new Event("selectionchange"));
+  editor.dispatchEvent(new Event("compositionstart"));
+  for (const chunk of ["n", "に"]) {
+    editor.value = "A" + chunk + "BCDE";
+    editor.setSelectionRange(1, 1 + chunk.length);
+    document.dispatchEvent(new Event("selectionchange"));
+    editor.dispatchEvent(
+      new InputEvent("input", {
+        inputType: "insertCompositionText",
+        isComposing: true,
+      }),
+    );
+  }
+  editor.setSelectionRange(2, 2);
+  editor.dispatchEvent(new Event("compositionend"));
+  key(editor, "z");
+  assert.equal(editor.value, "ABCDE");
+  assert.deepEqual([editor.selectionStart, editor.selectionEnd], [1, 1]);
+});
+
+function replaceSelection(
+  editor: HTMLTextAreaElement,
+  text: string,
+  inputType: string,
+): void {
+  const { selectionStart, selectionEnd } = editor;
+  editor.dispatchEvent(new InputEvent("beforeinput", { inputType }));
+  editor.setRangeText(text, selectionStart, selectionEnd);
+  const caret = selectionStart + text.length;
+  editor.setSelectionRange(caret, caret);
+  editor.dispatchEvent(new InputEvent("input", { inputType }));
+}
+
+test("давхардсан үгийн өмнөх засварыг бусдын оруулгын дараа зөв газраас буцаана", () => {
+  for (const paste of [true, false]) {
+    const editor = editorWith(paste ? "red red" : "red red red");
+    initUndoHistory({ editor, slot: () => "repeat-" + paste });
+    editor.focus();
+    editor.setSelectionRange(0, paste ? 0 : 4);
+    replaceSelection(
+      editor,
+      paste ? "red " : "",
+      paste ? "insertFromPaste" : "deleteByCut",
+    );
+    applyRemote(editor, [{ from: 4, to: 4, insert: "blue " }]);
+    const edited = editor.value;
+    key(editor, "z");
+    assert.equal(editor.value, paste ? "blue red red" : "red red blue red");
+    key(editor, "y");
+    assert.equal(editor.value, edited);
+  }
+});
+
+test("сонголт дотор давтагдсан үгийг солиход хажуугийн үгийн засварыг undo хадгална", () => {
+  for (const expand of [true, false]) {
+    const editor = editorWith(expand ? "red red" : "red red red");
+    initUndoHistory({ editor, slot: () => "replace-repeat-" + expand });
+    editor.focus();
+    const end = expand ? 4 : 8;
+    const insert = expand ? "red red " : "red ";
+    editor.setSelectionRange(0, end);
+    replaceSelection(editor, insert, "insertFromPaste");
+    applyRemote(editor, [
+      { from: insert.length, to: editor.value.length, insert: "blue" },
+    ]);
+    const edited = editor.value;
+    key(editor, "z");
+    assert.equal(editor.value, expand ? "red blue" : "red red blue");
+    key(editor, "y");
+    assert.equal(editor.value, edited);
+  }
+});

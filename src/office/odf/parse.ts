@@ -32,6 +32,17 @@ function spaces(xml: string, tag: TagInfo): string {
   return " ".repeat(Number.isFinite(count) && count > 0 ? count : 1);
 }
 
+interface Span {
+  readonly start: number;
+  readonly end: number;
+}
+
+function glyphOf(xml: string, tag: TagInfo): string | null {
+  if (tag.name === "text:s") return spaces(xml, tag);
+  if (tag.name === "text:tab") return "\t";
+  return SEPARATORS[tag.name] ?? null;
+}
+
 function odfNode(
   tag: { start: number; end: number },
   content: { start: number; end: number },
@@ -56,12 +67,70 @@ function odfNode(
   };
 }
 
+function pageNavigation(ids: string, depth: number) {
+  const shapes = new Map<string, Paragraph[]>();
+  for (const id of ids.trim().split(/\s+/)) shapes.set(id, []);
+  const other: Paragraph[] = [];
+  let target = other;
+  let shapeDepth = -1;
+
+  return {
+    enter(xml: string, tag: TagInfo, at: number) {
+      if (shapeDepth !== -1 || !tag.name.startsWith("draw:")) return;
+      const id = readAttr(xml, tag, "xml:id") ?? readAttr(xml, tag, "draw:id");
+      const shape = id === null ? undefined : shapes.get(id);
+      if (shape !== undefined) {
+        target = shape;
+        shapeDepth = at;
+      }
+    },
+    add(paragraph: Paragraph) {
+      target.push(paragraph);
+    },
+    close(at: number, paragraphs: Paragraph[]): boolean {
+      if (shapeDepth === at) {
+        target = other;
+        shapeDepth = -1;
+      }
+      if (at !== depth) return false;
+      for (const group of [...shapes.values(), other]) {
+        for (const paragraph of group) {
+          paragraph.index = paragraphs.length;
+          paragraphs.push(paragraph);
+        }
+      }
+      return true;
+    },
+  };
+}
+
+function slideOrder(xml: string, paragraphs: Paragraph[]) {
+  let page: ReturnType<typeof pageNavigation> | null = null;
+  return {
+    open(tag: TagInfo, stack: readonly string[]): void {
+      const presentation = stack.at(-2) === "office:presentation";
+      if (tag.name !== "draw:page" || !presentation)
+        return page?.enter(xml, tag, stack.length);
+      const ids = readAttr(xml, tag, "draw:nav-order");
+      if (ids) page = pageNavigation(ids, stack.length);
+    },
+    add(paragraph: Paragraph): void {
+      if (page) page.add(paragraph);
+      else paragraphs.push(paragraph);
+    },
+    close(depth: number): void {
+      if (page?.close(depth, paragraphs)) page = null;
+    },
+  };
+}
+
 export function parseOdfPart(name: string, xml: string): DocxPart {
   const paragraphs: Paragraph[] = [];
   const stack: string[] = [];
   const skipMarks: number[] = [];
   const styleStack: string[] = [];
 
+  const order = slideOrder(xml, paragraphs);
   let paragraphDepth = -1;
   let paragraphStart = -1;
   let buffer = "";
@@ -73,18 +142,19 @@ export function parseOdfPart(name: string, xml: string): DocxPart {
   const currentStyle = (): string =>
     styleStack.length > 0 ? styleStack[styleStack.length - 1]! : "";
 
-  const pushGlyph = (tag: TagInfo, char: string): void => {
-    const at = { start: tag.end, end: tag.end };
-    nodes.push(odfNode(tag, at, true, currentStyle(), char, buffer.length));
+  let pairedGlyph: { start: number; char: string; depth: number } | null = null;
+
+  const placeGlyph = (span: Span, char: string | null): void => {
+    if (char === null) return;
+    const at = { start: span.end, end: span.end };
+    if (char !== "\n")
+      nodes.push(odfNode(span, at, true, currentStyle(), char, buffer.length));
     buffer += char;
   };
 
   const onSelf = (tag: TagInfo): void => {
-    const tagName = tag.name;
-    if (SKIPPED_ELEMENTS.has(tagName) || !collecting()) return;
-    if (tagName === "text:s") pushGlyph(tag, spaces(xml, tag));
-    else if (tagName === "text:tab") pushGlyph(tag, "\t");
-    else buffer += SEPARATORS[tagName] ?? "";
+    if (SKIPPED_ELEMENTS.has(tag.name) || !collecting()) return;
+    placeGlyph(tag, glyphOf(xml, tag));
   };
 
   const openParagraph = (tag: TagInfo): void => {
@@ -105,13 +175,20 @@ export function parseOdfPart(name: string, xml: string): DocxPart {
       return;
     }
     if (skipping()) return;
+    const glyph = collecting() ? glyphOf(xml, tag) : null;
+    if (glyph !== null) {
+      pairedGlyph = { start: tag.start, char: glyph, depth: stack.length };
+      skipMarks.push(stack.length);
+      return;
+    }
+    order.open(tag, stack);
     if (paragraph) openParagraph(tag);
     else if (tagName === "text:span" && paragraphDepth >= 0)
       styleStack.push(spanStyle(xml, tag));
   };
 
   const closeParagraph = (tag: TagInfo): void => {
-    paragraphs.push({
+    order.add({
       part: name,
       index: paragraphs.length,
       rawStart: paragraphStart,
@@ -129,6 +206,9 @@ export function parseOdfPart(name: string, xml: string): DocxPart {
     const tagName = tag.name;
     if (skipMarks[skipMarks.length - 1] === stack.length) {
       skipMarks.pop();
+      const glyph = pairedGlyph?.depth === stack.length ? pairedGlyph : null;
+      if (glyph) placeGlyph({ start: glyph.start, end: tag.end }, glyph.char);
+      if (glyph) pairedGlyph = null;
       stack.pop();
       return;
     }
@@ -136,15 +216,12 @@ export function parseOdfPart(name: string, xml: string): DocxPart {
       if (tagName === "text:span" && styleStack.length > 0) styleStack.pop();
       else if (PARAGRAPHS.has(tagName) && paragraphDepth === stack.length)
         closeParagraph(tag);
+      order.close(stack.length);
     }
     stack.pop();
   };
 
-  const onTag = (tag: TagInfo): void => {
-    if (tag.kind === "self") onSelf(tag);
-    else if (tag.kind === "open") onOpen(tag);
-    else onClose(tag);
-  };
+  const handlers = { self: onSelf, open: onOpen, close: onClose };
 
   const onText = (start: number, end: number, text: string): void => {
     if (!collecting() || text === "") return;
@@ -158,7 +235,7 @@ export function parseOdfPart(name: string, xml: string): DocxPart {
     buffer += text;
   };
 
-  scanXml(xml, onTag, onText);
+  scanXml(xml, (tag) => handlers[tag.kind](tag), onText);
 
   return { name, xml, paragraphs };
 }

@@ -49,8 +49,14 @@ function inlineMd(
   for (const n of nodes) {
     if (n.type === "text") out += escapeText(n.value, cell, full);
     else if (n.type === "code") {
-      const ticks = "`".repeat((n.value.match(/`+/g)?.[0]?.length ?? 0) + 1);
-      const pad = n.value.startsWith("`") || n.value.endsWith("`") ? " " : "";
+      const runs = n.value.match(/`+/g) ?? [];
+      const ticks = "`".repeat(Math.max(0, ...runs.map((r) => r.length)) + 1);
+      const pad =
+        n.value.startsWith("`") ||
+        n.value.endsWith("`") ||
+        /^ [\s\S]*\S[\s\S]* $/.test(n.value)
+          ? " "
+          : "";
       out += ticks + pad + n.value + pad + ticks;
     } else if (n.type === "math") out += mathSource(n.open, n.value);
     else if (n.type === "blank") out += "_".repeat(n.width);
@@ -62,28 +68,30 @@ function inlineMd(
     else if (n.type === "del") out += `~~${inlineMd(n.children, cell, full)}~~`;
     else if (n.type === "image")
       out += `![${escapeText(n.alt, cell, full)}](${n.src})${imageAttrs(n)}`;
-    else if (n.auto) out += `<${n.url}>`;
+    else if (n.auto)
+      out += `<${n.children.map((c) => (c.type === "text" ? c.value : "")).join("")}>`;
     else out += `[${inlineMd(n.children, cell, full)}](${n.url})`;
   }
   return out;
 }
 
-function fenceFor(value: string): string {
-  const longest =
-    value
-      .match(/`{3,}/g)
-      ?.reduce((a, b) => (b.length > a.length ? b : a), "```") ?? "```";
-  return "`".repeat(Math.max(3, longest.length + 1));
+function fenceFor(value: string, info: string): string {
+  const marker = info.includes("`") ? "~" : "`";
+  const runs = value.match(marker === "~" ? /~{3,}/g : /`{3,}/g) ?? [];
+  const longest = runs.reduce((max, run) => Math.max(max, run.length), 3);
+  return marker.repeat(longest + 1);
 }
 
 function listMd(tree: ListTree, indent: string, full: boolean): string {
   return tree.entries
-    .map(({ item, sub }, i) => {
+    .map(({ item, children }, i) => {
       const marker = tree.ordered ? `${tree.start + i}.` : "-";
       const line = indent + marker + " " + inlineOut(item, false, full);
-      if (!sub) return line;
       const inner = indent + " ".repeat(marker.length + 1);
-      return line + "\n" + listMd(sub, inner, full);
+      return [
+        line,
+        ...children.map((child) => listMd(child, inner, full)),
+      ].join("\n");
     })
     .join("\n");
 }
@@ -174,8 +182,9 @@ function blockMd(b: Block, full: boolean, ratio = false): string {
     case "pagebreak":
       return "\\newpage";
     case "codeblock": {
-      const f = fenceFor(b.value);
-      return f + b.lang + "\n" + b.value + "\n" + f;
+      const f = fenceFor(b.value, b.lang);
+      const gap = b.lang.startsWith(f[0]!) ? " " : "";
+      return f + gap + b.lang + "\n" + b.value + "\n" + f;
     }
     case "latex":
       return b.value;

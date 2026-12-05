@@ -234,11 +234,8 @@ export class MultiSpellChecker implements SpellChecker {
           this.loadedIds = this.loadedIds.concat(msg.loaded);
           this._restResolve!({ loaded: msg.loaded, failed: msg.failed });
         } else if (msg.type === "error") {
-          if (this.ready) {
-            this._fatalEvent.emit(String(msg.error));
-          } else {
-            reject(new Error(msg.error));
-          }
+          if (this.ready) this._fatal(msg.error);
+          else reject(new Error(msg.error));
         }
       };
       this.worker.postMessage({ type: "init", base });
@@ -346,10 +343,8 @@ function* splitMixed(word: string, index: number): Generator<RawToken> {
 }
 
 export function* tokenize(text: string): Generator<RawToken> {
-  WORD_RE.lastIndex = 0;
-  let match;
   let prev: RawToken | null = null;
-  while ((match = WORD_RE.exec(text)) !== null) {
+  for (const match of text.matchAll(WORD_RE)) {
     for (const token of splitMixed(match[0], match.index)) {
       if (prev) {
         const gap = text.slice(prev.index + prev.word.length, token.index);
